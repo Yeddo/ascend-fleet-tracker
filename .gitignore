@@ -1,0 +1,8 @@
+*.bin
+*.elf
+*.map
+build/
+.env
+.env.*
+secrets.h
+local_secrets.h
