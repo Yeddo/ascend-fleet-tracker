@@ -53,13 +53,13 @@ The script uses OPI PSRAM for the panel and drawing buffers and a partition prof
 - **Light Auto** dims the panel from 10 p.m. through 7 a.m. Eastern time, after the tracker clock synchronizes. Tap the button to cycle to **Light Day** or **Light Dim**.
 - Hold **BOOT** for two seconds while the tracker is running to display the local settings address and login.
 
-## Network security
+## Security
 
 - Each device generates its own browser password and uses a separate temporary key for setup Wi-Fi. Wi-Fi changes are accepted only over that protected setup network.
 - Browser settings and flight history require Digest authentication. Settings changes also use a per-boot request token. The local web interface uses HTTP. Use it on a trusted network and keep it off the public internet.
 - The tracker validates TLS certificates when it connects to ADS-B, METAR, and NOAA Winds Aloft. Feed requests wait for the clock to synchronize.
 - Fleet and Wi-Fi settings live on the device. The repository starts with an empty fleet and contains no Wi-Fi credentials.
 
-## Handoff checks
+## Checks
 
 Before installing a newly flashed panel, run first-time setup on the intended Wi-Fi. Confirm that an incorrect Wi-Fi password leaves the setup page available, and that the tracker reconnects and retains settings after a power cycle. Check the address and IP fallback from a phone. On a CrowPanel, test each touch control, verify readability from the intended distance, and check the dimming modes. Use **Diagnostics** to confirm that ADS-B, METAR, and Winds Aloft have each reported a successful fetch.
