@@ -38,6 +38,8 @@
 #include <esp_partition.h>
 #include <LittleFS.h>
 #include "AirportDetail.h"
+#include "RegionalMapPack.h"
+#include "EmbeddedRegionalMap.h"
 #include "FlightReplay.h"
 #include "FlightReplayPage.h"
 #include "WindsAloft.h"
@@ -3008,6 +3010,7 @@ CrowPanelMapStorage regionalMap;
 TFT_eSPI tft;
 TFT_eSprite mapView(&tft);
 #endif
+RegionalMapPack builtInRegionalMap;
 WebServer server(80);
 Preferences prefs;
 bool replayStorageReady=false;
@@ -3251,36 +3254,49 @@ void drawAirportDetail(const AirportSegment* segments,size_t count,float lat,flo
   }
 }
 
+const RegionalMapPack& activeRegionalMap() {
 #if ASCEND_CROWPANEL_7
-void drawRegionalRoads() {
-  if(!regionalMap.pack.data)return;
+  if(regionalMap.pack.data)return regionalMap.pack;
+#endif
+  return builtInRegionalMap;
+}
+void drawRegionalRoads(const RegionalMapPack& map,int top,int bottom) {
+  if(!map.data)return;
   constexpr int minZoom[]={6,3,1,1,1};
   const uint16_t colors[]={tft.color565(80,91,92),tft.color565(99,110,108),
     tft.color565(118,122,104),tft.color565(151,139,104),tft.color565(166,148,106)};
   const float xScale=(MAP_W-1)*mapZoom*MAP_SCALE_X/65535.0f;
   const float yScale=(MAP_H-1)*mapZoom*MAP_SCALE_Y/65535.0f;
   const float xOffset=panX*mapZoom*MAP_SCALE_X,yOffset=panY*mapZoom*MAP_SCALE_Y;
-  for(unsigned i=0;i<regionalMap.pack.roadCount;++i) {
-    const RegionalRoad road=regionalMap.pack.road(i);
-    if(mapZoom<minZoom[road.kind])continue;
+  const float firstY=(top-2+yOffset)/yScale,lastY=(bottom+2+yOffset)/yScale;
+  for(unsigned i=0;i<map.roadCount;++i) {
+    const RegionalRoad road=map.road(i);
+    if(mapZoom<minZoom[road.kind] || (road.y1<firstY && road.y2<firstY) ||
+       (road.y1>lastY && road.y2>lastY))continue;
     const int x1=lroundf(road.x1*xScale-xOffset),x2=lroundf(road.x2*xScale-xOffset);
     const int y1=lroundf(road.y1*yScale-yOffset),y2=lroundf(road.y2*yScale-yOffset);
     if((x1<0 && x2<0) || (x1>=MAP_WIDTH && x2>=MAP_WIDTH) ||
        (y1<0 && y2<0) || (y1>=MAP_HEIGHT && y2>=MAP_HEIGHT))continue;
-    if(road.kind>=3 && mapZoom>=3)mapView.drawWideLine(x1,y1,x2,y2,1.4f,colors[road.kind]);
-    else mapView.drawLine(x1,y1,x2,y2,colors[road.kind]);
+#if ASCEND_CROWPANEL_7
+    if(road.kind>=3 && mapZoom>=3) {
+      mapView.drawWideLine(x1,y1,x2,y2,1.4f,colors[road.kind]);
+      continue;
+    }
+#endif
+    mapView.drawLine(x1,y1,x2,y2,colors[road.kind]);
   }
 }
-void drawRegionalPlaces() {
-  if(!regionalMap.pack.data)return;
+void drawRegionalPlaces(const RegionalMapPack& map,int top,int bottom) {
+  if(!map.data)return;
+  constexpr unsigned maxLabels=ASCEND_CROWPANEL_7 ? 24 : 12;
   struct Bounds {int left,top,right,bottom;};
-  Bounds occupied[24];
+  Bounds occupied[maxLabels];
   unsigned count=0;
   const float xScale=(MAP_W-1)*mapZoom*MAP_SCALE_X/65535.0f;
   const float yScale=(MAP_H-1)*mapZoom*MAP_SCALE_Y/65535.0f;
   const float xOffset=panX*mapZoom*MAP_SCALE_X,yOffset=panY*mapZoom*MAP_SCALE_Y;
-  for(unsigned i=0;i<regionalMap.pack.placeCount && count<24;++i) {
-    const RegionalPlace place=regionalMap.pack.place(i);
+  for(unsigned i=0;i<map.placeCount && count<maxLabels;++i) {
+    const RegionalPlace place=map.place(i);
     if(place.kind==2 && mapZoom<3)continue;
     const int x=lroundf(place.x*xScale-xOffset),y=lroundf(place.y*yScale-yOffset);
     const int labelWidth=strlen(place.name)*6;
@@ -3295,14 +3311,15 @@ void drawRegionalPlaces() {
     }
     if(overlap)continue;
     occupied[count++]=bounds;
+    if(bounds.bottom<top || bounds.top>=bottom)continue;
     mapView.drawPixel(x,y,tft.color565(178,188,188));
     mapView.setTextColor(tft.color565(178,188,188));
     mapView.drawString(place.name,x+3,y-9,1);
   }
 }
-#endif
 
-void drawMapBackground() {
+void drawMapBackground(int stripTop,int stripBottom) {
+  const RegionalMapPack& map=activeRegionalMap();
   // The physical strip was cleared before setting the translated viewport.
   const int count = sizeof(WATER_RUNS) / sizeof(WATER_RUNS[0]);
   for (int i=0; i<count; ++i) {
@@ -3323,9 +3340,7 @@ void drawMapBackground() {
   for (float lon=-83.2f; lon<-81.99f; lon+=0.2f)
     for (int y=0; y<MAP_HEIGHT; y+=7) mapView.drawPixel(mapX(lon), y, grid);
 
-#if ASCEND_CROWPANEL_7
-  drawRegionalRoads();
-#endif
+  drawRegionalRoads(map,stripTop,stripBottom);
   uint16_t landText=tft.color565(145,173,154),waterText=tft.color565(122,180,210);
   mapLabel("MICHIGAN",42.96f,-82.94f,landText);
   mapLabel("ONTARIO",42.83f,-82.30f,landText);
@@ -3337,13 +3352,8 @@ void drawMapBackground() {
     drawAirportDetail(AIRPORT_DETAIL_0,sizeof(AIRPORT_DETAIL_0)/sizeof(AIRPORT_DETAIL_0[0]),42.911f,-82.529f);
     drawAirportDetail(AIRPORT_DETAIL_1,sizeof(AIRPORT_DETAIL_1)/sizeof(AIRPORT_DETAIL_1[0]),42.737f,-82.889f);
   }
-#if ASCEND_CROWPANEL_7
-  drawRegionalPlaces();
-  const bool osmVisible=regionalMap.pack.data || mapZoom>=6;
-#else
-  const bool osmVisible=mapZoom>=6;
-#endif
-  if(osmVisible) {
+  drawRegionalPlaces(map,stripTop,stripBottom);
+  if(map.data || mapZoom>=6) {
     mapView.setTextColor(TFT_LIGHTGREY);
     mapView.drawString("OpenStreetMap contributors",94,MAP_HEIGHT-12,1);
   }
@@ -3355,10 +3365,7 @@ void drawMapBackground() {
   airport(42.999401f,-82.308899f,"CYZR",7,0,TFT_LIGHTGREY);
   airport(42.7367516f,-82.8888376f,"57D",-24,26,TFT_LIGHTGREY);
   mapView.setTextColor(TFT_LIGHTGREY);
-#if ASCEND_CROWPANEL_7
-  if(!regionalMap.pack.data)
-#endif
-    mapView.drawString("Port Huron",mapX(-82.425f)+5,mapY(42.975f)+7,1);
+  if(!map.data)mapView.drawString("Port Huron",mapX(-82.425f)+5,mapY(42.975f)+7,1);
 
   // North arrow and local nautical-mile scale.
   mapView.drawLine(15, 29, 15, 13, TFT_WHITE);
@@ -4266,15 +4273,14 @@ String airportDistance(const Flight& f,int airport) {
   int sector=(int)floorf((direction+360+22.5f)/45)%8;
   return String(miles,miles<100 ? 1 : 0)+" NM "+compass[sector];
 }
-void paintMapLayers(int plane,bool fresh) {
+void paintMapLayers(int plane,bool fresh,int stripTop,int stripBottom) {
   const Flight& f=fleet[plane];
-  drawMapBackground();drawTrail(plane);
+  drawMapBackground(stripTop,stripBottom);drawTrail(plane);
   if(f.have && inView(f.lat,f.lon)) {
     int x=mapX(f.lon),y=mapY(f.lat);
     if(!fresh)drawLastPlane(x,y,f.track);
     else if(isfinite(f.track))drawPlane(x,y,f.track);
     else mapView.drawCircle(x,y,5,TFT_WHITE);
-#if ASCEND_CROWPANEL_7
     const int labelWidth=f.reg.length()*6+(fresh ? 0 : 36)+8;
     const int labelX=constrain(x+12,2,MAP_WIDTH-labelWidth-2);
     const int labelY=constrain(y-16,2,MAP_HEIGHT-33);
@@ -4282,19 +4288,18 @@ void paintMapLayers(int plane,bool fresh) {
     mapView.fillRect(labelX,labelY,labelWidth,13,background);
     mapView.setTextColor(fresh ? TFT_WHITE : TFT_ORANGE,background);
     mapView.drawString(f.reg+(fresh ? "" : " STALE"),labelX+4,labelY+3,1);
-#endif
   }
 }
 void paintMap(int plane,bool fresh) {
 #if ASCEND_CROWPANEL_7
   mapView.fillSprite(landColor);
-  paintMapLayers(plane,fresh);
+  paintMapLayers(plane,fresh,0,MAP_HEIGHT);
   mapView.pushSprite(MAP_X,MAP_Y);
 #else
   for(int row=0;row<MAP_H;row+=STRIP_H) {
     mapView.resetViewport();mapView.fillSprite(landColor);
     mapView.setViewport(0,-row,MAP_W,MAP_H,true);
-    paintMapLayers(plane,fresh);
+    paintMapLayers(plane,fresh,row,row+STRIP_H);
     mapView.resetViewport();mapView.pushSprite(MAP_X,MAP_Y+row);
   }
 #endif
@@ -4993,6 +4998,9 @@ void serveDiagnostics() {
   html+="</table></section>";
 #if ASCEND_CROWPANEL_7
   html+="<section><h2>Map</h2><p>"+String(regionalMap.status())+"</p></section>";
+#else
+  html+="<section><h2>Map</h2><p>"+String(builtInRegionalMap.data ?
+    "Built-in regional road map" : "Built-in shoreline map")+"</p></section>";
 #endif
   html+="<p><a href='/diagnostics'>Refresh diagnostics</a></p></body></html>";
   server.send(200,"text/html",html);
@@ -5424,6 +5432,8 @@ void setup() {
   const int spriteHeight=STRIP_H;
 #endif
   brandBlue=tft.color565(17,79,151);landColor=tft.color565(24,38,35);waterColor=tft.color565(18,51,74);shoreColor=tft.color565(58,100,116);
+  if(!builtInRegionalMap.validate(EMBEDDED_REGION_MAP,sizeof(EMBEDDED_REGION_MAP)))
+    Serial.println("Built-in regional map failed validation");
   if(!mapView.createSprite(MAP_WIDTH,spriteHeight)){tft.setTextColor(TFT_RED,TFT_BLACK);tft.drawString("Map allocation failed",10,90,2);return;}
   if(autoCycle)startAutomaticDisplay();
   else showPage(fleetCount ? selected : PAGE_OVERVIEW);

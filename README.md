@@ -22,11 +22,13 @@ Hold **BOOT** for two seconds to show browser access details. Hold it for five s
 
 ## Optional offline map
 
+Both displays have a built-in regional map with major roads and place names. The 480×320 display uses that map directly from firmware.
+
 1. Copy [ascend-region.ascmap](maps/ascend-region.ascmap) to the top level of an existing FAT32 microSD card. Keep the filename as shown.
 2. With the CrowPanel off, insert the card. On V1.3–V1.5 boards, set the function switches to **MIC & TF Card** (S1 and S0 both set to 1) if they are in a different position.
 3. Power on and open **Diagnostics**. The **Map** section reports whether the regional map pack loaded.
 
-The pack adds roads and place names around Port Huron, Ray Community, and the Ontario side of the St. Clair River. More roads and place labels appear as you zoom. The map loads into memory at startup. The built-in map is used when the card or map pack is unavailable. The board's expansion connector should be left clear for this configuration.
+The CrowPanel pack adds secondary and tertiary roads and more place names around Port Huron, Ray Community, and the Ontario side of the St. Clair River. More detail appears as you zoom. The map loads into memory at startup. The built-in map is used when the card or map pack is unavailable. The board's expansion connector should be left clear for this configuration.
 
 [Map data and build instructions](maps/README.md) · [Elecrow board and switch documentation](https://media-cdn.elecrow.com/wiki/ESP32_Display-7.0_inch%28Advance_Series%29wiki.html)
 
