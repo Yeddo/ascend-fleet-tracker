@@ -1,6 +1,16 @@
 # Ascend Fleet Tracker
 
-The default sketch targets the existing 480×320 SPI ST7796 display and ESP32 Dev Module. The build script selects the 800×480 Elecrow CrowPanel Advance 7-inch ESP32-S3 dashboard.
+The sketch in [firmware/Ascend_Fleet_Tracker](firmware/Ascend_Fleet_Tracker) defaults to a 480×320 SPI ST7796 display and ESP32 Dev Module. The build script selects the 800×480 Elecrow CrowPanel Advance 7-inch ESP32-S3 dashboard.
+
+## First-time setup
+
+1. Power on the tracker. It shows a temporary network named **Ascend-…**, a network key, and a separate browser password. If the screen has returned to the dashboard, hold **BOOT** for five seconds to open setup again.
+2. Join the temporary network on a phone or computer. Open **http://192.168.4.1/settings** and sign in as **admin** with the browser password on the tracker.
+3. Under **Wi-Fi**, enter the local network name and password. The tracker tests the connection before it saves the new network.
+4. Rejoin the local Wi-Fi on your phone or computer. Open the **ascend-….local** address shown on the tracker or use the IP address beneath it.
+5. Open **Settings** and enter a display name and up to eight aircraft registrations. Open **Live** to see feed status and control the display.
+
+Hold **BOOT** for two seconds to show browser access details. Hold it for five seconds to reopen the temporary network and change Wi-Fi. The setup network closes after five minutes when idle and shortly after a successful connection.
 
 ## CrowPanel setup
 
@@ -12,7 +22,7 @@ The default sketch targets the existing 480×320 SPI ST7796 display and ESP32 De
 
 ## Build and upload on Windows
 
-Install Arduino ESP32 **2.0.17**, ArduinoJson **7.4.3**, and LovyanGFX **1.2.7** using Arduino IDE's board and library managers. From PowerShell in the sketch folder, compile with:
+Install Arduino ESP32 **2.0.17**, ArduinoJson **7.4.3**, and LovyanGFX **1.2.7** using Arduino IDE's board and library managers. From PowerShell in the repository folder, compile with:
 
 ```powershell
 .\build_crowpanel.ps1
@@ -32,3 +42,14 @@ The script uses OPI PSRAM for the panel and drawing buffers and a partition prof
 - Use **−** and **+** to zoom and drag a zoomed map to pan. **Recenter** returns to the configured aircraft-following or airport view.
 - **Light Auto** dims the panel from 10 p.m. through 7 a.m. Eastern time, after the tracker clock synchronizes. Tap the button to cycle to **Light Day** or **Light Dim**.
 - Hold **BOOT** for two seconds while the tracker is running to display the local settings address and login.
+
+## Network security
+
+- Each device generates its own browser password and uses a separate temporary key for setup Wi-Fi. Wi-Fi changes are accepted only over that protected setup network.
+- Browser settings and flight history require Digest authentication. Settings changes also use a per-boot request token. The local web interface uses HTTP. Use it on a trusted network and keep it off the public internet.
+- The tracker validates TLS certificates when it connects to ADS-B, METAR, and NOAA Winds Aloft. Feed requests wait for the clock to synchronize.
+- Fleet and Wi-Fi settings live on the device. The repository starts with an empty fleet and contains no Wi-Fi credentials.
+
+## Handoff checks
+
+Before installing a newly flashed panel, run first-time setup on the intended Wi-Fi. Confirm that an incorrect Wi-Fi password leaves the setup page available, and that the tracker reconnects and retains settings after a power cycle. Check the address and IP fallback from a phone. On a CrowPanel, test each touch control, verify readability from the intended distance, and check the dimming modes. Use **Diagnostics** to confirm that ADS-B, METAR, and Winds Aloft have each reported a successful fetch.

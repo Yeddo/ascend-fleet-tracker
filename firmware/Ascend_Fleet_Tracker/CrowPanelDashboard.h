@@ -202,8 +202,16 @@ void renderCrowPanel(bool wasAccess) {
   const bool metarCached=weather.have && (weather.failed || WiFi.status()!=WL_CONNECTED ||
     (trackerUtc()>=1700000000 && trackerUtc()-weather.observed>5400));
   const String footer="KPHN  "+weather.category+(metarCached ? " (cached)" : "")+"  |  "+weather.wind+"  |  "+weather.visibility+
-    "     "+aloftUtc(weather.observed)+"     "+(arrival ? String("Arrival view") : autoCycle ? String("Cycling") : String("Pinned"));
+    "     "+aloftUtc(weather.observed);
+  const bool connected=WiFi.status()==WL_CONNECTED;
+  const char* status=wifiTesting ? "Joining Wi-Fi" : !connected ? "Wi-Fi offline" :
+    !fleetCount ? "Add aircraft" : feedState==FEED_RATE_LIMITED ? "Feed rate limited" :
+    feedState==FEED_ERROR ? "Feed unavailable" : fresh ? (arrival ? "Arrival view" : "Live position") :
+    fleet[plane].have ? "Stale position" : feedState==FEED_WAITING ? "Checking feed" : "No aircraft report";
   tft.fillRect(8,450,784,22,tft.color565(16,30,41));
   tft.setTextColor(TFT_LIGHTGREY,tft.color565(16,30,41));tft.drawString(footer,16,452,2);
+  tft.drawFastVLine(608,453,15,TFT_DARKGREY);
+  tft.setTextColor(fresh && connected ? TFT_CYAN : TFT_ORANGE,tft.color565(16,30,41));
+  tft.drawString(status,624,452,2);
   dirty=false;
 }

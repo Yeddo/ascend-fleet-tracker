@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include "FeedTrust.h"
 
 enum class PollKind : uint8_t { Adsb, Metar, Winds, Clock };
 
@@ -52,8 +53,8 @@ inline void fetchTrackerRequest(TrackerRequest& request) {
     return;
   }
   WiFiClientSecure client;
-  if(request.kind==PollKind::Winds)client.setCACert(NOMADS_ROOT_CA);
-  else client.setInsecure();
+  client.setCACert(request.kind==PollKind::Adsb ? ADS_B_ROOT_CA :
+    request.kind==PollKind::Metar ? METAR_ROOT_CA : NOMADS_ROOT_CA);
   client.setHandshakeTimeout(6);
   HTTPClient http;
   http.useHTTP10(true);http.setConnectTimeout(5000);http.setTimeout(6000);

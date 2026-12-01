@@ -1,7 +1,7 @@
 /* Ascend Fleet Tracker v0.7 - 2026-11-22
    ESP32 Dev Module / Arduino ESP32 2.0.17 / TFT_eSPI / ArduinoJson 7.
    Keep existing ST7796S wiring and User_Setup.h. Touch is disabled by default; no SD needed.
-   Settings: local browser, username admin, random password shown on screen.
+   Settings: local browser, username admin. Hold BOOT to reveal the device password.
    Hold BOOT for 2 seconds WHILE RUNNING to show settings access again.
    Fleet and Wi-Fi settings persist in NVS; trails are RAM-only (240 fixes/plane).
    All planes are polled, including those not currently displayed.
@@ -10,9 +10,10 @@
    Off-region fixes are recorded but not plotted. Close zoom shows runway markings.
    Logo supplied by user. Map: Natural Earth (public domain).
    Local HTTP settings page is for trusted Wi-Fi only; do not port-forward.
-   NOAA NOMADS uses validated HTTPS. ADS-B and METAR use the existing unverified HTTPS clients.
+   ADS-B, METAR, and NOAA NOMADS use validated HTTPS.
 */
 #include <WiFi.h>
+#include <ESPmDNS.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <WebServer.h>
@@ -41,6 +42,7 @@
 #include "WindsAloft.h"
 #include "NomadsTrust.h"
 #include "TrackerNetwork.h"
+#include "SettingsStyle.h"
 
 #if !ASCEND_CROWPANEL_7
 #ifndef ST7796_DRIVER
@@ -3027,12 +3029,17 @@ const float RAY_RUNWAYS[][4]={
 bool followAircraft=true;
 float panX=0,panY=0;
 bool autoCycle=true,activeOnly=true,ready=false,dirty=true,prefsReady=false;
-bool apOn=false,wifiTesting=false,wifiApplyPending=false;
+bool apOn=false,setupClosing=false,showAdminKey=false,wifiTesting=false,wifiApplyPending=false;
+uint32_t setupExpires=0;
+String setupPass,hostName,displayName="Ascend Fleet Tracker";
+IPAddress mdnsAddress;
+uint32_t nextMdns=0;
+constexpr uint32_t SETUP_WINDOW_MS=300000;
 String wifiSsid,wifiPass,candidateSsid,candidatePass,adminPass,csrf,apName;
 String wifiNotice="";
-uint32_t nextPoll=0,lastCycle=0,lastPaint=0,overlayUntil=0,offlineSince=0;
+uint32_t nextPoll=0,lastCycle=0,lastPaint=0,overlayUntil=0;
 uint32_t wifiTestStarted=0,buttonSince=0,lastReconnect=0;
-bool buttonHandled=false;
+bool buttonHandled=false,buttonSetupHandled=false;
 uint32_t requestDelay=5000;
 TrackerNetwork trackerNetwork;
 uint32_t networkRevision=0;
@@ -3058,7 +3065,7 @@ constexpr bool touchReady=false;
 #endif
 int cycleVisits=0;
 uint32_t nextWeather=0;
-uint32_t nextAloft=0;
+uint32_t nextAloft=0,nextClock=0;
 constexpr int ALOFT_OFFSETS_HOURS[]={0,2,4};
 struct AloftForecast {
   time_t valid=0,run=0;
@@ -3401,21 +3408,30 @@ void field(int y,const char* label,const String& value,uint16_t color) {
   tft.drawString(label,358,y,1);tft.setTextColor(color,TFT_BLACK);tft.drawString(value,358,y+12,2);
 }
 void drawAccess() {
-  tft.fillRect(6,32,344,274,TFT_BLACK);
-  tft.setTextColor(TFT_CYAN,TFT_BLACK);tft.drawString("SETTINGS ACCESS",14,40,2);
+  const bool station=WiFi.status()==WL_CONNECTED;
+  const bool setup=apOn && !setupClosing;
+  tft.fillRect(6,32,450,274,TFT_BLACK);
+  tft.setTextColor(TFT_CYAN,TFT_BLACK);
+  tft.drawString(setup ? "WI-FI SETUP" : "BROWSER ACCESS",14,40,2);
   tft.setTextColor(TFT_WHITE,TFT_BLACK);
-  if(apOn) {
-    tft.drawString("Setup Wi-Fi: "+apName,14,72,2);
-    tft.drawString("Wi-Fi key: "+adminPass,14,96,2);
-    tft.drawString("Open http://192.168.4.1",14,123,2);
+  if(setup) {
+    tft.drawString("1. Join Wi-Fi: "+apName,14,71,2);
+    tft.drawString("   Network key: "+setupPass,14,95,2);
+    tft.drawString("2. Open http://192.168.4.1",14,124,2);
+  } else if(station) {
+    if(mdnsAddress!=IPAddress())tft.drawString("http://"+hostName+".local",14,75,2);
+    tft.drawString("http://"+WiFi.localIP().toString(),14,102,2);
   } else {
-    tft.drawString("On the same Wi-Fi, open:",14,73,2);
-    tft.drawString("http://"+WiFi.localIP().toString(),14,99,2);
+    tft.drawString("Waiting for Wi-Fi connection",14,75,2);
+    tft.drawString("Keep holding BOOT to open Wi-Fi setup",14,102,2);
   }
-  tft.drawString("User: admin",14,158,2);
-  tft.drawString("Password: "+adminPass,14,183,2);
-  tft.drawString("Hold BOOT 2 sec to show this again",14,238,1);
-  tft.drawString("Local settings - trusted network only",14,258,1);
+  if(showAdminKey) {
+    tft.drawString("Browser user: admin",14,151,2);
+    tft.drawString("Browser password: "+adminPass,14,176,2);
+  }
+  tft.setTextColor(TFT_LIGHTGREY,TFT_BLACK);
+  tft.drawString("Hold BOOT for 2 sec to see the browser login.",14,228,1);
+  tft.drawString("Hold BOOT for 5 sec to open Wi-Fi setup.",14,250,1);
 }
 // AviationWeather.gov OpenAPI: altim=hPa, elev=m, cloud base=ft AGL,
 // wind=kt and true degrees, obsTime=Unix seconds. Missing data stays missing.
@@ -3532,19 +3548,18 @@ bool syncClockFromNomads(time_t observed) {
   clockBootstrapping.store(false);
   return synchronized;
 }
+void scheduleClock() {
+  nextClock=millis()+60000;
+  auto* request=new(std::nothrow) TrackerRequest;
+  if(!request){windsStatus.failure("Clock request allocation failed");return;}
+  request->kind=PollKind::Clock;
+  request->revision=networkRevision;
+  request->valid=weather.observed;
+  if(!trackerNetwork.submit(request))windsStatus.failure("Network task unavailable");
+}
 void scheduleAloft() {
   const time_t now=trackerUtc();
   const uint32_t started=millis();
-  if(now<1700000000) {
-    nextAloft=started+60000;
-    auto* request=new(std::nothrow) TrackerRequest;
-    if(!request){windsStatus.failure("Request allocation failed");return;}
-    request->kind=PollKind::Clock;
-    request->revision=networkRevision;
-    request->valid=weather.observed;
-    if(!trackerNetwork.submit(request))windsStatus.failure("Network task unavailable");
-    return;
-  }
 
   const time_t firstValid=(now/3600+1)*3600;
   int slot=0;
@@ -4226,7 +4241,8 @@ void renderScreen() {
   static String accessSignature;
   bool showAccess=overlayUntil && (int32_t)(overlayUntil-millis())>0;
   if(showAccess) {
-    String signature=String(apOn ? 1 : 0)+WiFi.localIP().toString()+adminPass;
+    String signature=String(apOn)+String(setupClosing)+String(showAdminKey)+
+      WiFi.localIP().toString()+mdnsAddress.toString()+setupPass;
     // Draw the access panel once, not over a freshly redrawn map every second.
     if(!accessVisible || signature!=accessSignature) {
 #if ASCEND_CROWPANEL_7
@@ -4314,7 +4330,8 @@ bool parseFleet(String text,String* result,int& count) {
 String fleetText() {String s;for(int i=0;i<fleetCount;++i){if(i)s+='\n';s+=fleet[i].reg;}return s;}
 bool saveConfig() {
   if(!prefsReady)return false;
-  JsonDocument doc;doc["fleet"]=fleetText();doc["cycle"]=autoCycle;doc["active"]=activeOnly;
+  JsonDocument doc;doc["fleet"]=fleetText();doc["name"]=displayName;
+  doc["cycle"]=autoCycle;doc["active"]=activeOnly;
   doc["seconds"]=cycleSeconds;doc["selected"]=selected;
   doc["zoom"]=fixedZoom;doc["autoZoom"]=autoZoom;doc["follow"]=followAircraft;doc["metar"]=includeWeather;
   doc["aloft"]=includeAloft;
@@ -4328,7 +4345,9 @@ void loadSettings() {
   adminPass=prefsReady ? prefs.getString("admin","") : "";
   if(adminPass.length()<8){adminPass=randomKey();if(prefsReady)prefs.putString("admin",adminPass);}
   csrf=randomKey()+randomKey();
-  String mac=WiFi.macAddress();mac.replace(":","");apName="Ascend-"+mac.substring(mac.length()-4);
+  String mac=WiFi.macAddress();mac.replace(":","");
+  const String suffix=mac.substring(mac.length()-6);
+  apName="Ascend-"+suffix;hostName="ascend-"+suffix;hostName.toLowerCase();
   JsonDocument credentials;
   if(prefsReady && !deserializeJson(credentials,prefs.getString("wifi","{}").c_str())) {
     wifiSsid=credentials["ssid"] | wifiSsid;
@@ -4338,6 +4357,7 @@ void loadSettings() {
   JsonDocument doc;
   if(prefsReady && !deserializeJson(doc,prefs.getString("config","{}").c_str())) {
     regs=doc["fleet"] | regs;
+    displayName=doc["name"] | displayName;
     autoCycle=doc["cycle"] | true;activeOnly=doc["active"] | true;
     cycleSeconds=constrain(doc["seconds"] | 15,5,300);selected=doc["selected"] | 0;
     fixedZoom=doc["zoom"] | 2;
@@ -4355,28 +4375,90 @@ void loadSettings() {
   selected=count ? constrain(selected,0,count-1) : 0;
 }
 void startSetupAP() {
-  if(apOn)return;
-  WiFi.mode(WIFI_AP_STA);
-  apOn=WiFi.softAP(apName.c_str(),adminPass.c_str());
-  overlayUntil=millis()+30000;dirty=true;
+  if(!apOn) {
+    WiFi.mode(WIFI_AP_STA);
+    setupPass=randomKey();
+    apOn=WiFi.softAP(apName.c_str(),setupPass.c_str(),1,false,2);
+    if(!apOn){setupPass="";return;}
+  }
+  setupClosing=false;
+  setupExpires=millis()+SETUP_WINDOW_MS;
+  overlayUntil=millis()+60000;
+  showAdminKey=true;dirty=true;
+}
+bool overSetupNetwork() {
+  return apOn && server.client().localIP()==WiFi.softAPIP();
+}
+void serviceDiscovery() {
+  const IPAddress current=WiFi.status()==WL_CONNECTED ? WiFi.localIP() : IPAddress();
+  if(current==mdnsAddress)return;
+  if(mdnsAddress!=IPAddress()){MDNS.end();mdnsAddress=IPAddress();}
+  if(current==IPAddress() || (int32_t)(millis()-nextMdns)<0)return;
+  nextMdns=millis()+15000;
+  if(MDNS.begin(hostName.c_str())) {
+    MDNS.addService("http","tcp",80);
+    mdnsAddress=current;dirty=true;
+    Serial.println("Tracker settings http://"+hostName+".local");
+  }
 }
 bool authorized(bool post=false) {
-  if(!server.authenticate("admin",adminPass.c_str())){server.requestAuthentication();return false;}
   server.sendHeader("Cache-Control","no-store");
-  if(post && (!server.hasArg("csrf") || server.arg("csrf")!=csrf)) {
-    server.send(403,"text/plain","Session expired. Reload the settings page.");return false;
+  server.sendHeader("X-Content-Type-Options","nosniff");
+  server.sendHeader("X-Frame-Options","DENY");
+  server.sendHeader("Referrer-Policy","no-referrer");
+  const String host=server.hostHeader();
+  const String address=server.client().localIP().toString();
+  const String localName=hostName+".local";
+  if(host!=address && host!=address+":80" && !host.equalsIgnoreCase(localName) &&
+     !host.equalsIgnoreCase(localName+":80")) {
+    server.send(421,"text/plain","Open the local address shown on the tracker.");
+    return false;
+  }
+  const String auth=server.header("Authorization");
+  const int start=auth.indexOf("uri=\"");
+  const int end=auth.indexOf('"',start+5);
+  String requestPath=start>=0 && end>start ? auth.substring(start+5,end) : "";
+  const int query=requestPath.indexOf('?');
+  if(query>=0)requestPath.remove(query);
+  if(!auth.startsWith("Digest ") || requestPath!=server.uri() || !server.authenticate("admin",adminPass.c_str())) {
+    server.requestAuthentication(DIGEST_AUTH,"Ascend Fleet Tracker","Hold BOOT for 2 seconds to see the browser password.");
+    return false;
+  }
+  if(post && (!server.hasArg("csrf") || !server.arg("csrf").equalsConstantTime(csrf))) {
+    server.send(403,"text/plain","Session expired. Reload the page and try again.");
+    return false;
   }
   return true;
 }
 String tokenField() {return "<input type='hidden' name='csrf' value='"+csrf+"'>";}
+String trackerPageHeader(const String& title,const String& subtitle,const char* route) {
+  String page;page.reserve(4500);
+  page="<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>";
+  page+=htmlEscape(title)+" | Ascend</title>";page+=FPSTR(SETTINGS_STYLE);
+  page+="</head><body><header><h1>"+htmlEscape(title)+"</h1>";
+  if(subtitle.length())page+="<p class='muted'>"+htmlEscape(subtitle)+"</p>";
+  page+="</header><nav aria-label='Tracker'>";
+  const char* const hrefs[]={"/","/settings","/logbook","/diagnostics"};
+  const char* const labels[]={"Live","Settings","Logbook","Diagnostics"};
+  for(int i=0;i<4;++i) {
+    page+="<a href='"+String(hrefs[i])+"'";
+    if(strcmp(route,hrefs[i])==0)page+=" aria-current='page'";
+    page+=">"+String(labels[i])+"</a>";
+  }
+  return page+"</nav>";
+}
 void homePage() {
   if(!authorized())return;
-  String h;h.reserve(11000);
-  h="<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>Ascend Flight Tracker</title>";
-  h+="<style>body{font:16px system-ui;background:#101b24;color:#eef4fa;max-width:760px;margin:24px auto;padding:0 18px}h1{color:#81b9ff}section{background:#1b2c3a;padding:20px;border-radius:12px;margin:18px 0}input,textarea,select,button{font:inherit;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #688;margin:7px 0}textarea,input[type=text],input[type=password],select{width:100%}button{background:#1260ac;color:white;cursor:pointer}label{display:block;margin-top:8px}.muted{color:#bbcbd7}td,th{text-align:left;padding:8px;border-bottom:1px solid #40505b}table{width:100%}a{color:#8bc7ff}</style></head><body>";
-  h+="<h1>Ascend Aviation</h1><p>Flight tracker settings</p><p class='muted'>Viewing "+(autoCycle && arrivalFlight>=0 ? String("Arrival near ")+MAP_AIRPORT_NAMES[arrivalAirport] : overviewPage ? String("Fleet overview") : weatherPage ? String("KPHN METAR") : aloftPage ? String("Winds Aloft") : htmlEscape(fleet[selected].reg))+(autoCycle ? " &middot; automatic cycling" : " &middot; paused")+"</p>";
-  h+="<p class='muted'>"+htmlEscape(feedStatusLine())+"</p>";
-  h+="<p><a href='/diagnostics'>Diagnostics</a> &middot; <a href='/logbook'>Flight logbook</a></p>";
+  const bool settings=server.uri()=="/settings";
+  const bool provisioning=overSetupNetwork() && !setupClosing;
+  String h=trackerPageHeader(displayName,settings ? String("Set up the fleet, display, and network.") :
+    feedStatusLine(),settings ? "/settings" : "/");
+  h.reserve(12000);h+="<main>";
+  if(provisioning && !settings)h+="<p class='notice'>You're on the setup network. <a href='/settings#wifi'>Connect to Wi-Fi</a></p>";
+  if(settings && server.arg("saved")=="1")h+="<p class='notice' role='status'>Settings saved.</p>";
+  if(wifiNotice.length())h+="<p class='notice' role='status'>"+htmlEscape(wifiNotice)+"</p>";
+  if(!settings) {
+    if(!fleetCount)h+="<section><h2>Add your fleet</h2><p>Enter up to eight registrations to start tracking.</p><a class='action' href='/settings#fleet'>Add aircraft</a></section>";
   h+="<section><h2>Display controls</h2><form action='/display' method='post'>"+tokenField();
   h+="<button name='action' value='prev'>Previous</button> <button name='action' value='next'>Next</button> ";
   h+="<button name='action' value='toggle'>"+String(autoCycle ? "Pause" : "Resume")+"</button> ";
@@ -4417,7 +4499,6 @@ void homePage() {
     h+="</table></div>";
   } else h+="<p>Waiting for the tracker to synchronize UTC.</p>";
   h+="<p class='muted'>Interpolated from model pressure levels using forecast heights. <a href='https://aviationweather.gov/gfa/#winds'>AWC graphical winds</a></p></section>";
-  if(wifiNotice.length())h+="<p>"+htmlEscape(wifiNotice)+"</p>";
   h+="<section><h2>Aircraft</h2><table><tr><th>Registration</th><th>Report</th><th>Speed</th></tr>";
   for(int i=0;i<fleetCount;++i){h+="<tr><td>"+htmlEscape(fleet[i].reg)+"</td><td>"+htmlEscape(fleetReportStatus(i))+"</td><td>";
     if(isFresh(i) && isfinite(fleet[i].knots))h+=String((int)lroundf(fleet[i].knots))+" kt / "+String((int)lroundf(fleet[i].knots*1.15077945f))+" mph";
@@ -4449,8 +4530,11 @@ void homePage() {
     else h+="<p class='muted'>No flight events this session.</p>";
   }
   h+="</section>";
-  h+="<section><h2>Fleet and cycling</h2><form action='/settings' method='post'>"+tokenField();
+  } else {
+  h+="<section id='fleet'><h2>Fleet and display</h2><form action='/settings' method='post'>"+tokenField();
+  h+="<label>Display name<input type='text' name='deviceName' maxlength='32' required value='"+htmlEscape(displayName)+"'></label>";
   h+="<label>Aircraft registrations (one per line, up to 8)<textarea name='fleet' rows='6' maxlength='110'>"+htmlEscape(fleetText())+"</textarea></label>";
+  h+="<fieldset><legend>Automatic display</legend>";
   h+="<label><input type='checkbox' name='cycle'"+String(autoCycle ? " checked" : "")+"> Automatically cycle aircraft</label>";
   h+="<label><input type='checkbox' name='smartFocus'"+String(smartFocus ? " checked" : "")+"> Fleet overview and automatic airborne focus</label>";
   h+="<label><input type='checkbox' name='active'"+String(activeOnly ? " checked" : "")+"> Prefer aircraft with fresh moving reports when airborne focus is off</label>";
@@ -4458,6 +4542,7 @@ void homePage() {
   h+="<label><input type='checkbox' name='metar'"+String(includeWeather ? " checked" : "")+"> Include KPHN METAR in cycle</label>";
   h+="<label><input type='checkbox' name='arrivalFocus'"+String(arrivalFocus ? " checked" : "")+"> Focus on nearby descents during automatic cycling</label>";
   h+="<label><input type='checkbox' name='aloft'"+String(includeAloft ? " checked" : "")+"> Include KPHN Winds Aloft in cycle</label>";
+  h+="</fieldset><fieldset><legend>Map and airport</legend>";
   h+="<label>Fixed map zoom<select name='zoom'>";
   for(int z:ZOOM_LEVELS)h+="<option value='"+String(z)+"'"+(fixedZoom==z ? " selected" : "")+">"+String(z)+"x</option>";
   h+="</select></label><label><input type='checkbox' name='follow'"+String(followAircraft ? " checked" : "")+"> Follow selected aircraft within the stored map</label>";
@@ -4468,18 +4553,28 @@ void homePage() {
   h+="<option value='1'"+String(mapAirport==1 ? " selected" : "")+">57D - Ray Community</option></select></label>";
   h+="<label>KPHN METAR runway estimate<select name='windRunway'>";
   for(int n=0;n<4;++n)h+="<option value='"+String(n)+"'"+(n==windRunway ? " selected" : "")+">"+WIND_RUNWAYS[n]+"</option>";
-  h+="</select></label><p class='muted'>For an airport close-up, turn off following and select 12x. Runway wind is a steady-wind estimate from the METAR for this desk display.</p><button>Save fleet and display settings</button></form>";
+  h+="</select></label><p class='muted'>For an airport close-up, turn off following and select 12x. Runway wind is a steady-wind estimate from the METAR for this desk display.</p></fieldset><button>Save settings</button></form>";
   h+="<p class='muted'>Airborne focus shows the fleet while quiet, switches to a fresh airborne report, and cycles through airborne aircraft when several are flying. If enabled, METAR still appears in the cycle. All aircraft are checked in the background.</p></section>";
 #if ASCEND_ENABLE_TOUCH
   h+="<section><h2>Touchscreen</h2><p>After connecting touch wiring, calibrate by touching the corner targets on the display. Calibration pauses tracking; restart the ESP32 to cancel if touch is not connected.</p><form action='/calibrate' method='post'>"+tokenField()+"<button>Calibrate touchscreen</button></form></section>";
 #endif
   h+="<section><h2>Recorded trails</h2><p>Up to 240 position fixes per aircraft, collected since this tracker started. Switching aircraft preserves each trail. Rebooting clears them. These are not complete-flight downloads.</p>";
   for(int i=0;i<fleetCount;++i)h+="<p><a href='/track?plane="+String(i)+"'>Download "+htmlEscape(fleet[i].reg)+" positions (CSV)</a> &middot; "+String(fleet[i].count)+" fixes</p>";
-  h+="</section><section><h2>Wi-Fi</h2><p>Current network: "+htmlEscape(wifiSsid)+"</p><form action='/wifi' method='post'>"+tokenField();
-  h+="<label>New network name<input name='ssid' type='text' maxlength='32' required autocomplete='off'></label><label>New password<input name='password' type='password' maxlength='63' autocomplete='new-password'></label>";
-  h+="<label><input type='checkbox' name='open'> This is an open network (no password)</label><button>Test and save new Wi-Fi</button></form>";
-  h+="<p class='muted'>The tracker tests the new connection before saving. On failure it restores the old network. A password-protected setup network remains available during recovery. Hold BOOT for 2 seconds to see access details.</p></section>";
-  h+="<p class='muted'>Local settings over HTTP: use a trusted network. No internet port forwarding. Flight data: <a href='https://adsb.fi'>adsb.fi</a>. Basemap: Natural Earth. Airport detail: <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap contributors (ODbL)</a>. Runway geometry: FAA records via AirNav, October 29, 2026. CYZR is a location marker only. Desk display only.</p></body></html>";
+  h+="</section><section id='wifi'><h2>Wi-Fi</h2>";
+  h+="<p>Configured network <strong>"+(wifiSsid.length() ? htmlEscape(wifiSsid) : String("None"))+"</strong></p>";
+  if(provisioning) {
+    h+="<form action='/wifi' method='post'>"+tokenField();
+    h+="<label>Network name<input name='ssid' type='text' maxlength='32' required autocomplete='off'></label>";
+    h+="<label>Network password<input name='password' type='password' maxlength='63' autocomplete='new-password'></label>";
+    h+="<label><input type='checkbox' name='open'> This network has no password</label><button>Connect to Wi-Fi</button></form>";
+    h+="<p class='muted'>The tracker tests the connection before saving. After it connects, use the new address on its screen.</p>";
+  } else {
+    h+="<p>To change networks, hold BOOT for five seconds, join the setup Wi-Fi shown on the tracker, then open <strong>http://192.168.4.1/settings</strong>.</p>";
+  }
+  if(mdnsAddress!=IPAddress())h+="<p>Local address <a href='http://"+hostName+".local/settings'>"+hostName+".local</a></p>";
+  h+="</section>";
+  }
+  h+="</main><footer>Desk display &middot; Local access on a trusted network. Data from <a href='https://adsb.fi'>adsb.fi</a>, Natural Earth, and <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap contributors</a> (ODbL). Runway geometry from FAA records via AirNav.</footer></body></html>";
   server.send(200,"text/html",h);
 }
 void redirectHome() {server.sendHeader("Location","/");server.send(303,"text/plain","Saved. Return to settings.");}
@@ -4515,6 +4610,11 @@ void selectPlane() {
 }
 void updateSettings() {
   if(!authorized(true))return;
+  String newName=server.arg("deviceName");newName.trim();
+  if(!newName.length() || newName.length()>32){server.send(400,"text/plain","Enter a display name of up to 32 characters.");return;}
+  for(unsigned i=0;i<newName.length();++i)if((unsigned char)newName[i]<32 || newName[i]==127) {
+    server.send(400,"text/plain","The display name cannot include control characters.");return;
+  }
   String list[MAX_AIRCRAFT];int count;
   if(!parseFleet(server.arg("fleet"),list,count)){server.send(400,"text/plain","Enter up to 8 unique registrations, one per line, using letters, digits or hyphens (3-12 characters).");return;}
   int seconds=server.arg("seconds").toInt();if(seconds<5 || seconds>300){server.send(400,"text/plain","Cycle duration must be 5-300 seconds.");return;}
@@ -4537,6 +4637,8 @@ void updateSettings() {
   int oldZoom=fixedZoom;bool oldWeather=includeWeather,oldAloft=includeAloft;
   int oldAirport=mapAirport,oldRunway=windRunway;
   bool oldSmartFocus=smartFocus,oldArrivalFocus=arrivalFocus;
+  const String oldName=displayName;
+  displayName=newName;
   fleet=replacement;fleetCount=count;selected=newSelected;cycleSeconds=seconds;
   autoCycle=server.hasArg("cycle");activeOnly=server.hasArg("active");
   fixedZoom=zoom;autoZoom=server.hasArg("autoZoom");followAircraft=server.hasArg("follow");includeWeather=server.hasArg("metar");
@@ -4547,7 +4649,7 @@ void updateSettings() {
     delete[] fleet;fleet=old;fleetCount=oldCount;selected=oldSelected;cycleSeconds=oldSeconds;autoCycle=oldCycle;activeOnly=oldActive;fixedZoom=oldZoom;autoZoom=oldAutoZoom;followAircraft=oldFollow;includeWeather=oldWeather;
     mapAirport=oldAirport;windRunway=oldRunway;
     includeAloft=oldAloft;
-    smartFocus=oldSmartFocus;arrivalFocus=oldArrivalFocus;
+    smartFocus=oldSmartFocus;arrivalFocus=oldArrivalFocus;displayName=oldName;
     server.send(500,"text/plain","Settings were not saved. Previous settings retained.");return;
   }
   arrivalFlight=-1;arrivalAirport=-1;
@@ -4555,12 +4657,18 @@ void updateSettings() {
     for(int i=0;i<fleetCount;++i)fleet[i].autoView=AutoMapView{};
   }
   if(autoCycle)startAutomaticDisplay();
-  else showPage(selected);
+  else showPage(fleetCount ? selected : PAGE_OVERVIEW);
   cycleVisits=0;
-  delete[] old;pollIndex=0;nextPoll=millis()+1000;overlayUntil=0;redirectHome();
+  delete[] old;pollIndex=0;nextPoll=millis()+1000;overlayUntil=0;
+  server.sendHeader("Location","/settings?saved=1");
+  server.send(303,"text/plain","Settings saved.");
 }
 void updateWifi() {
   if(!authorized(true))return;
+  if(!overSetupNetwork() || setupClosing){
+    server.send(403,"text/plain","Hold BOOT for 5 seconds and join the setup Wi-Fi shown on the tracker.");
+    return;
+  }
   if(wifiTesting || wifiApplyPending){server.send(409,"text/plain","A Wi-Fi test is already running. Wait 45 seconds.");return;}
   String ssid=server.arg("ssid"),pass=server.arg("password");
   if(ssid.length()<1 || ssid.length()>32 || (!server.hasArg("open") && (pass.length()<8 || pass.length()>63))){server.send(400,"text/plain","Enter an SSID and an 8-63 character password, or explicitly select open network.");return;}
@@ -4781,14 +4889,6 @@ const char* replayEndLabel(uint8_t reason) {
   if(reason==EVENT_INTERRUPTED)return "Power interruption";
   return "Signal loss";
 }
-String trackerPageHeader(const char* title) {
-  return String("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>")+
-    title+"</title><style>body{font:16px system-ui;background:#101b24;color:#eef4fa;max-width:760px;margin:24px auto;padding:0 18px}"
-    "a{color:#8bc7ff}section,article{background:#1b2c3a;padding:16px;border-radius:10px;margin:12px 0}"
-    "th,td{text-align:left;padding:8px;border-bottom:1px solid #40505b}table{width:100%}.muted{color:#bbcbd7}"
-    "svg{vertical-align:middle;background:#10202b;border-radius:6px;margin-right:12px}strong{color:#c5e6ff}"
-    "</style></head><body><p><a href='/'>Tracker settings</a></p><h1>"+title+"</h1>";
-}
 String diagnosticTime(uint32_t stamp) {
   const uint32_t seconds=(uint32_t)(millis()-stamp)/1000;
   const time_t now=trackerUtc();
@@ -4804,7 +4904,7 @@ void appendDiagnostic(String& html,const char* name,const FetchStatus& status) {
 }
 void serveDiagnostics() {
   if(!authorized())return;
-  String html=trackerPageHeader("Tracker diagnostics");
+  String html=trackerPageHeader("Diagnostics",displayName,"/diagnostics");
   html+="<section><p>Wi-Fi ";
   if(WiFi.status()==WL_CONNECTED)html+="connected &middot; "+String(WiFi.RSSI())+" dBm";
   else html+="disconnected";
@@ -4867,7 +4967,7 @@ void serveLogbook() {
   if(!authorized())return;
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200,"text/html","");
-  server.sendContent(trackerPageHeader("Flight logbook"));
+  server.sendContent(trackerPageHeader("Flight logbook",displayName,"/logbook"));
   if(!replayStorageReady)server.sendContent("<p>Replay storage is unavailable.</p>");
   else {
     server.sendContent("<p class='muted'>Up to five saved flights per tail. Times, durations and altitudes reflect the recorded ADS-B fixes.</p>");
@@ -5013,7 +5113,8 @@ void configureWeb() {
 #if ASCEND_ENABLE_TOUCH
   server.on("/calibrate",HTTP_POST,[](){if(!authorized(true))return;calibratePending=true;server.send(200,"text/html","<p>Touch the corner targets on the tracker. <a href='/'>Return to settings</a></p>");});
 #endif
-  server.on("/",HTTP_GET,homePage);server.on("/settings",HTTP_POST,updateSettings);
+  server.on("/",HTTP_GET,homePage);server.on("/settings",HTTP_GET,homePage);
+  server.on("/settings",HTTP_POST,updateSettings);
   server.on("/select",HTTP_POST,selectPlane);server.on("/wifi",HTTP_POST,updateWifi);
   server.on("/display",HTTP_POST,controlDisplay);
   server.on("/track",HTTP_GET,downloadTrack);
@@ -5090,7 +5191,7 @@ void applyAdsb(int i,const TrackerRequest& request) {
   feedState=FEED_OK;
   acceptReport(i,chosen);
 }
-void serviceTrackerNetwork(bool showAccess) {
+void serviceTrackerNetwork() {
   if(TrackerRequest* result=trackerNetwork.collect()) {
     const bool current=result->revision==networkRevision && WiFi.status()==WL_CONNECTED;
     if(current) {
@@ -5114,10 +5215,14 @@ void serviceTrackerNetwork(bool showAccess) {
     }
     delete result;
   }
-  if(wifiTesting || showAccess || trackerNetwork.busy())return;
+  if(wifiTesting || trackerNetwork.busy())return;
 
   const uint32_t now=millis();
   const bool connected=WiFi.status()==WL_CONNECTED;
+  if(connected && trackerUtc()<1700000000) {
+    if((int32_t)(now-nextClock)>=0)scheduleClock();
+    return;
+  }
   const char* metarUrl="https://aviationweather.gov/api/data/metar?ids=KPHN&format=json";
   if(connected && (int32_t)(now-nextWeather)>=0) {
     nextWeather=now+300000;
@@ -5151,7 +5256,7 @@ void serviceTrackerNetwork(bool showAccess) {
 void serviceWifi() {
   if(wifiApplyPending){
     ++networkRevision;
-    wifiApplyPending=false;startSetupAP();WiFi.disconnect(false,false);
+    wifiApplyPending=false;setupExpires=millis()+SETUP_WINDOW_MS;WiFi.disconnect(false,false);
     WiFi.begin(candidateSsid.c_str(),candidatePass.c_str());wifiTesting=true;wifiTestStarted=millis();dirty=true;
   }
   if(wifiTesting){
@@ -5161,31 +5266,41 @@ void serviceWifi() {
       String encoded;serializeJson(credentials,encoded);
       if(prefsReady && prefs.putString("wifi",encoded)>0){
         wifiSsid=candidateSsid;wifiPass=candidatePass;wifiNotice="New Wi-Fi saved.";
-      }else{wifiNotice="Connected, but persistent save failed. Old settings remain in memory.";}
-      candidatePass="";wifiTesting=false;overlayUntil=millis()+25000;offlineSince=0;nextPoll=millis()+1000;
+      }else{
+        WiFi.disconnect(false,false);
+        if(wifiSsid.length())WiFi.begin(wifiSsid.c_str(),wifiPass.c_str());
+        candidatePass="";wifiTesting=false;
+        wifiNotice="Could not save Wi-Fi settings. The previous settings are still available.";
+        dirty=true;return;
+      }
+      candidatePass="";wifiTesting=false;overlayUntil=millis()+25000;nextPoll=millis()+1000;
+      setupClosing=true;setupExpires=millis()+20000;showAdminKey=false;
+      nextMdns=0;
       configTime(0,0,"pool.ntp.org","time.nist.gov");dirty=true;
     }else if((uint32_t)(millis()-wifiTestStarted)>45000){
       wifiTesting=false;candidatePass="";WiFi.disconnect(false,false);
       if(wifiSsid.length())WiFi.begin(wifiSsid.c_str(),wifiPass.c_str());
-      wifiNotice="New Wi-Fi failed; previous network restored. Reload to check.";overlayUntil=millis()+25000;dirty=true;
+      wifiNotice="Could not join the new Wi-Fi. Check its name and password, then try again.";
+      overlayUntil=millis()+60000;dirty=true;
     }
     return;
   }
-  if(WiFi.status()==WL_CONNECTED){
-    offlineSince=0;
-    // Close the recovery AP after successful recovery and the access overlay expires.
-    if(apOn && (int32_t)(millis()-overlayUntil)>0){WiFi.softAPdisconnect(true);apOn=false;dirty=true;}
-  }else{
-    if(!offlineSince)offlineSince=millis();
-    if((uint32_t)(millis()-offlineSince)>30000)startSetupAP();
-    if(wifiSsid.length() && (uint32_t)(millis()-lastReconnect)>30000){WiFi.reconnect();lastReconnect=millis();}
+  if(apOn && (int32_t)(millis()-setupExpires)>=0) {
+    WiFi.softAPdisconnect(true);apOn=false;setupClosing=false;setupPass="";
+    dirty=true;
   }
+  if(WiFi.status()!=WL_CONNECTED && wifiSsid.length() && (uint32_t)(millis()-lastReconnect)>30000) {
+    WiFi.reconnect();lastReconnect=millis();
+  }
+  serviceDiscovery();
 }
 void serviceButton() {
   if(digitalRead(0)==LOW){
     if(!buttonSince)buttonSince=millis();
-    if(!buttonHandled && (uint32_t)(millis()-buttonSince)>1800){overlayUntil=millis()+25000;buttonHandled=true;dirty=true;}
-  }else{buttonSince=0;buttonHandled=false;}
+    const uint32_t held=millis()-buttonSince;
+    if(!buttonHandled && held>=1800){overlayUntil=millis()+45000;showAdminKey=true;buttonHandled=true;dirty=true;}
+    if(!buttonSetupHandled && held>=5000 && !wifiTesting){startSetupAP();buttonSetupHandled=true;}
+  }else{buttonSince=0;buttonHandled=false;buttonSetupHandled=false;}
 }
 void chooseNext() {
   bool anyActive=false;for(int i=0;i<fleetCount;++i)if(isActive(i))anyActive=true;
@@ -5242,7 +5357,8 @@ void setup() {
   if(!trackerNetwork.begin())Serial.println("Network task initialization failed");
   configureWeb();
   if(WiFi.status()==WL_CONNECTED)Serial.println("Tracker settings IP "+WiFi.localIP().toString());
-  overlayUntil=millis()+25000;nextPoll=millis()+1000;lastCycle=millis();ready=true;dirty=true;
+  if(!apOn)overlayUntil=millis()+8000;
+  nextPoll=millis()+1000;lastCycle=millis();ready=true;dirty=true;
 }
 void loop() {
   if(!ready){delay(100);return;}
@@ -5258,7 +5374,7 @@ void loop() {
   serviceCrowTouch(showAccess);
 #endif
   if(!showAccess)serviceDisplayCycle();
-  serviceTrackerNetwork(showAccess);
+  serviceTrackerNetwork();
   if(dirty || (uint32_t)(millis()-lastPaint)>=1000){renderScreen();lastPaint=millis();}
   delay(5);
 }

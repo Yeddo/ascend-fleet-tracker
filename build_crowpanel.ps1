@@ -16,7 +16,7 @@ if (Test-Path -LiteralPath $config) { $configArgs = @('--config-file', $config) 
 
 $board = 'esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=default_8MB,CDCOnBoot=default'
 $buildPath = Join-Path $env:TEMP 'ascend-crowpanel-build'
-$sketch = $PSScriptRoot
+$sketch = Join-Path $PSScriptRoot 'firmware\Ascend_Fleet_Tracker'
 & $cli @configArgs compile --fqbn $board --build-path $buildPath --build-property 'compiler.cpp.extra_flags=-DASCEND_CROWPANEL_7=1' $sketch
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Output "CrowPanel firmware built in $buildPath"
