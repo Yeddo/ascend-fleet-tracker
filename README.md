@@ -16,9 +16,19 @@ Hold **BOOT** for two seconds to show browser access details. Hold it for five s
 
 - Use the **CrowPanel Advance 7-inch ESP32-S3**, hardware revision V1.3, V1.4, or V1.5. Select **With Acrylic Case** when ordering. The tracker connects through the built-in 2.4 GHz Wi-Fi. Use a 5 V / 2 A USB power supply for desk use.
 - The supplied case pieces provide a protective cover. Elecrow documents rear hanging and fixed mounting holes. For a desk, use an angled tablet stand with a padded cradle and room for the USB cable.
-- The board has a microSD (TF) slot. The tracker draws its regional basemap and airport detail from flash and stores flight recordings in internal LittleFS. It works without removable storage.
+- The board has a microSD (TF) slot for the optional offline map pack. Flight recordings use internal LittleFS.
 
 [Elecrow CrowPanel documentation](https://github.com/Elecrow-RD/CrowPanel-Advance-7-HMI-ESP32-S3-AI-Powered-IPS-Touch-Screen-800x480)
+
+## Optional offline map
+
+1. Copy [ascend-region.ascmap](maps/ascend-region.ascmap) to the top level of an existing FAT32 microSD card. Keep the filename as shown.
+2. With the CrowPanel off, insert the card. On V1.3–V1.5 boards, set the function switches to **MIC & TF Card** (S1 and S0 both set to 1) if they are in a different position.
+3. Power on and open **Diagnostics**. The **Map** section reports whether the regional map pack loaded.
+
+The pack adds roads and place names around Port Huron, Ray Community, and the Ontario side of the St. Clair River. More roads and place labels appear as you zoom. The map loads into memory at startup. The built-in map is used when the card or map pack is unavailable. The board's expansion connector should be left clear for this configuration.
+
+[Map data and build instructions](maps/README.md) · [Elecrow board and switch documentation](https://media-cdn.elecrow.com/wiki/ESP32_Display-7.0_inch%28Advance_Series%29wiki.html)
 
 ## Build and upload on Windows
 

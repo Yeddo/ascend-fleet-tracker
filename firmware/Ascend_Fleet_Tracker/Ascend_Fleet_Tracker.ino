@@ -24,6 +24,7 @@
 #endif
 #if ASCEND_CROWPANEL_7
 #include "CrowPanel7.h"
+#include "CrowPanelMapStorage.h"
 #else
 #include <TFT_eSPI.h>
 #endif
@@ -3002,6 +3003,7 @@ Flight* fleet=nullptr;
 #if ASCEND_CROWPANEL_7
 CrowPanel7 tft;
 lgfx::LGFX_Sprite mapView(&tft);
+CrowPanelMapStorage regionalMap;
 #else
 TFT_eSPI tft;
 TFT_eSprite mapView(&tft);
@@ -3249,6 +3251,57 @@ void drawAirportDetail(const AirportSegment* segments,size_t count,float lat,flo
   }
 }
 
+#if ASCEND_CROWPANEL_7
+void drawRegionalRoads() {
+  if(!regionalMap.pack.data)return;
+  constexpr int minZoom[]={6,3,1,1,1};
+  const uint16_t colors[]={tft.color565(80,91,92),tft.color565(99,110,108),
+    tft.color565(118,122,104),tft.color565(151,139,104),tft.color565(166,148,106)};
+  const float xScale=(MAP_W-1)*mapZoom*MAP_SCALE_X/65535.0f;
+  const float yScale=(MAP_H-1)*mapZoom*MAP_SCALE_Y/65535.0f;
+  const float xOffset=panX*mapZoom*MAP_SCALE_X,yOffset=panY*mapZoom*MAP_SCALE_Y;
+  for(unsigned i=0;i<regionalMap.pack.roadCount;++i) {
+    const RegionalRoad road=regionalMap.pack.road(i);
+    if(mapZoom<minZoom[road.kind])continue;
+    const int x1=lroundf(road.x1*xScale-xOffset),x2=lroundf(road.x2*xScale-xOffset);
+    const int y1=lroundf(road.y1*yScale-yOffset),y2=lroundf(road.y2*yScale-yOffset);
+    if((x1<0 && x2<0) || (x1>=MAP_WIDTH && x2>=MAP_WIDTH) ||
+       (y1<0 && y2<0) || (y1>=MAP_HEIGHT && y2>=MAP_HEIGHT))continue;
+    if(road.kind>=3 && mapZoom>=3)mapView.drawWideLine(x1,y1,x2,y2,1.4f,colors[road.kind]);
+    else mapView.drawLine(x1,y1,x2,y2,colors[road.kind]);
+  }
+}
+void drawRegionalPlaces() {
+  if(!regionalMap.pack.data)return;
+  struct Bounds {int left,top,right,bottom;};
+  Bounds occupied[24];
+  unsigned count=0;
+  const float xScale=(MAP_W-1)*mapZoom*MAP_SCALE_X/65535.0f;
+  const float yScale=(MAP_H-1)*mapZoom*MAP_SCALE_Y/65535.0f;
+  const float xOffset=panX*mapZoom*MAP_SCALE_X,yOffset=panY*mapZoom*MAP_SCALE_Y;
+  for(unsigned i=0;i<regionalMap.pack.placeCount && count<24;++i) {
+    const RegionalPlace place=regionalMap.pack.place(i);
+    if(place.kind==2 && mapZoom<3)continue;
+    const int x=lroundf(place.x*xScale-xOffset),y=lroundf(place.y*yScale-yOffset);
+    const int labelWidth=strlen(place.name)*6;
+    const Bounds bounds={x-3,y-10,x+labelWidth+6,y+4};
+    if(bounds.left<5 || bounds.right>=MAP_WIDTH-5 || bounds.top<6 ||
+       bounds.bottom>=MAP_HEIGHT-28 || (bounds.left<32 && bounds.top<35))continue;
+    bool overlap=false;
+    for(unsigned n=0;n<count;++n) {
+      const Bounds& other=occupied[n];
+      if(bounds.left<other.right && bounds.right>other.left && bounds.top<other.bottom &&
+         bounds.bottom>other.top){overlap=true;break;}
+    }
+    if(overlap)continue;
+    occupied[count++]=bounds;
+    mapView.drawPixel(x,y,tft.color565(178,188,188));
+    mapView.setTextColor(tft.color565(178,188,188));
+    mapView.drawString(place.name,x+3,y-9,1);
+  }
+}
+#endif
+
 void drawMapBackground() {
   // The physical strip was cleared before setting the translated viewport.
   const int count = sizeof(WATER_RUNS) / sizeof(WATER_RUNS[0]);
@@ -3270,6 +3323,9 @@ void drawMapBackground() {
   for (float lon=-83.2f; lon<-81.99f; lon+=0.2f)
     for (int y=0; y<MAP_HEIGHT; y+=7) mapView.drawPixel(mapX(lon), y, grid);
 
+#if ASCEND_CROWPANEL_7
+  drawRegionalRoads();
+#endif
   uint16_t landText=tft.color565(145,173,154),waterText=tft.color565(122,180,210);
   mapLabel("MICHIGAN",42.96f,-82.94f,landText);
   mapLabel("ONTARIO",42.83f,-82.30f,landText);
@@ -3280,8 +3336,16 @@ void drawMapBackground() {
   if(mapZoom>=6) {
     drawAirportDetail(AIRPORT_DETAIL_0,sizeof(AIRPORT_DETAIL_0)/sizeof(AIRPORT_DETAIL_0[0]),42.911f,-82.529f);
     drawAirportDetail(AIRPORT_DETAIL_1,sizeof(AIRPORT_DETAIL_1)/sizeof(AIRPORT_DETAIL_1[0]),42.737f,-82.889f);
+  }
+#if ASCEND_CROWPANEL_7
+  drawRegionalPlaces();
+  const bool osmVisible=regionalMap.pack.data || mapZoom>=6;
+#else
+  const bool osmVisible=mapZoom>=6;
+#endif
+  if(osmVisible) {
     mapView.setTextColor(TFT_LIGHTGREY);
-    mapView.drawString("Map detail: OpenStreetMap",94,MAP_HEIGHT-12,1);
+    mapView.drawString("OpenStreetMap contributors",94,MAP_HEIGHT-12,1);
   }
   runway(KPHN_RUNWAYS[0][0],KPHN_RUNWAYS[0][1],KPHN_RUNWAYS[0][2],KPHN_RUNWAYS[0][3],"04","22");
   runway(KPHN_RUNWAYS[1][0],KPHN_RUNWAYS[1][1],KPHN_RUNWAYS[1][2],KPHN_RUNWAYS[1][3],"10","28");
@@ -3291,7 +3355,10 @@ void drawMapBackground() {
   airport(42.999401f,-82.308899f,"CYZR",7,0,TFT_LIGHTGREY);
   airport(42.7367516f,-82.8888376f,"57D",-24,26,TFT_LIGHTGREY);
   mapView.setTextColor(TFT_LIGHTGREY);
-  mapView.drawString("Port Huron",mapX(-82.425f)+5,mapY(42.975f)+7,1);
+#if ASCEND_CROWPANEL_7
+  if(!regionalMap.pack.data)
+#endif
+    mapView.drawString("Port Huron",mapX(-82.425f)+5,mapY(42.975f)+7,1);
 
   // North arrow and local nautical-mile scale.
   mapView.drawLine(15, 29, 15, 13, TFT_WHITE);
@@ -4207,6 +4274,15 @@ void paintMapLayers(int plane,bool fresh) {
     if(!fresh)drawLastPlane(x,y,f.track);
     else if(isfinite(f.track))drawPlane(x,y,f.track);
     else mapView.drawCircle(x,y,5,TFT_WHITE);
+#if ASCEND_CROWPANEL_7
+    const int labelWidth=f.reg.length()*6+(fresh ? 0 : 36)+8;
+    const int labelX=constrain(x+12,2,MAP_WIDTH-labelWidth-2);
+    const int labelY=constrain(y-16,2,MAP_HEIGHT-33);
+    const uint16_t background=tft.color565(18,29,38);
+    mapView.fillRect(labelX,labelY,labelWidth,13,background);
+    mapView.setTextColor(fresh ? TFT_WHITE : TFT_ORANGE,background);
+    mapView.drawString(f.reg+(fresh ? "" : " STALE"),labelX+4,labelY+3,1);
+#endif
   }
 }
 void paintMap(int plane,bool fresh) {
@@ -4914,7 +4990,11 @@ void serveDiagnostics() {
   appendDiagnostic(html,"ADS-B",adsbStatus);
   appendDiagnostic(html,"KPHN METAR",metarStatus);
   appendDiagnostic(html,"KPHN Winds Aloft",windsStatus);
-  html+="</table></section><p><a href='/diagnostics'>Refresh diagnostics</a></p></body></html>";
+  html+="</table></section>";
+#if ASCEND_CROWPANEL_7
+  html+="<section><h2>Map</h2><p>"+String(regionalMap.status())+"</p></section>";
+#endif
+  html+="<p><a href='/diagnostics'>Refresh diagnostics</a></p></body></html>";
   server.send(200,"text/html",html);
 }
 String flightLogEntry(File& file,const ReplayHeader& header,int plane,uint32_t id) {
@@ -5329,6 +5409,7 @@ void setup() {
   tft.fillScreen(TFT_BLACK);
 #if ASCEND_CROWPANEL_7
   if(prefsReady)crowBrightness=constrain(prefs.getUChar("panelLight",0),0,2);
+  regionalMap.load();
   mapView.setPsram(true);
   mapView.setColorDepth(16);
   const int spriteHeight=MAP_HEIGHT;
